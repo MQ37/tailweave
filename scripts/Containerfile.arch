@@ -1,0 +1,7 @@
+# Arch Linux userland for the QEMU test guest (`sh vm.sh arch-test`):
+# Arch's own iproute2, nftables, dnsmasq, procps and util-linux replace the
+# Debian ones. Built by `sh vm.sh image` (network); rolling release, so
+# `sh vm.sh arch-test` prints the package versions it ran with.
+FROM docker.io/library/archlinux@sha256:5d5afbcdeaddc1d57f4ac5dcd65d71d9f4d68469aec2e5398ca9d1406548abc8
+RUN pacman -Sy --noconfirm --needed iproute2 nftables dnsmasq procps-ng util-linux coreutils \
+ && pacman -Scc --noconfirm

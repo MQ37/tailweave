@@ -1,0 +1,8 @@
+{
+  "BackendState": "Running",
+  "Self": { "UserID": 42, "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"] },
+  "User": { "42": { "LoginName": "fictional@example.invalid" } },
+  "CurrentTailnet": { "Name": "fixture.example.invalid" },
+  "Peer": { "fictional-peer": { "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"] } },
+  "AuthURL": "DO-NOT-RETURN-THIS-SENSITIVE-FIELD"
+}

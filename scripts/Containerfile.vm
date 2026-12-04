@@ -1,0 +1,8 @@
+# Tool image for the QEMU test guest and the dependency inventory:
+# QEMU, a Debian kernel, busybox and the helpers scripts/vm-run.sh uses.
+# Built by `sh vm.sh image` (network); everything else runs offline.
+FROM docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl qemu-system-x86 linux-image-amd64 \
+      busybox-static cpio iproute2 procps dbus-daemon libjansson4 libedit2 python3 sudo sudo-rs iptables \
+ && rm -rf /var/lib/apt/lists/*

@@ -1,0 +1,5 @@
+.build-path
+/target/
+# Local working notes and evidence, not published
+/artifacts/
+/AGENTS.md
