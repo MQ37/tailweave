@@ -103,7 +103,9 @@ pub struct Facts {
     pub tailscale: Option<String>,
     pub curl: bool,
     pub sudo: bool,
-    pub forwarding: bool,
+    /// `/etc/sysctl.d/60-tailweave.conf` from an older Tailweave: it kept
+    /// IPv4 forwarding on at every boot.
+    pub old_sysctl: bool,
     pub resolver: Resolver,
     /// Network manager that can feed DNS servers to systemd-resolved.
     pub manager: Option<&'static str>,
@@ -202,8 +204,7 @@ pub fn gather() -> Facts {
         tailscale,
         curl: exists("/usr/bin/curl"),
         sudo: exists("/usr/bin/sudo"),
-        forwarding: std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
-            .is_ok_and(|v| v.trim() == "1"),
+        old_sysctl: Path::new(SYSCTL).exists(),
         resolver,
         manager,
         service,
@@ -238,7 +239,9 @@ pub enum Step {
     Packages(Vec<&'static str>),
     /// Official install script (Debian/Ubuntu); Arch uses its package.
     Tailscale,
-    Forwarding,
+    /// Remove an older Tailweave's boot-time forwarding file; the service
+    /// turns forwarding on itself, only while it runs.
+    OldSysctl,
     /// Switch name resolution to the systemd-resolved stub.
     Dns,
     Service,
@@ -300,8 +303,8 @@ pub fn plan(f: &Facts, choices: Choices) -> (Vec<Step>, Vec<String>) {
             ),
         }
     }
-    if !f.forwarding {
-        steps.push(Step::Forwarding);
+    if f.old_sysctl {
+        steps.push(Step::OldSysctl);
     }
     let dns = dns_switchable(f) && choices.dns;
     if dns {
@@ -388,9 +391,10 @@ impl Step {
             Step::Tailscale => {
                 "Install Tailscale with its official script (the system Tailscale may stay logged out)".into()
             }
-            Step::Forwarding => {
-                format!("Turn on IPv4 forwarding, needed to route to the tailnets ({SYSCTL})")
-            }
+            Step::OldSysctl => format!(
+                "Remove {SYSCTL} from an older Tailweave (it kept IPv4 forwarding on at every \
+                 boot; the service now turns it on only while it runs)"
+            ),
             Step::Dns => format!(
                 "Use systemd-resolved for name lookups, so every app resolves tailnet names \
                  (your DNS servers still come from {}; undone if it does not work)",
@@ -414,10 +418,7 @@ impl Step {
                 .map(|c| c.join(" "))
                 .collect(),
             Step::Tailscale => vec![TAILSCALE_SCRIPT.into()],
-            Step::Forwarding => vec![
-                format!("sudo install -m 0644 FILE {SYSCTL}  # net.ipv4.ip_forward = 1"),
-                "sudo sysctl -w net.ipv4.ip_forward=1".into(),
-            ],
+            Step::OldSysctl => vec![format!("sudo rm -f {SYSCTL}")],
             Step::Dns => {
                 let mut c = Vec::new();
                 if f.family == Family::Debian {
@@ -453,7 +454,6 @@ pub fn check() -> Value {
         "family": format!("{:?}", f.family).to_lowercase(),
         "tailscale": f.tailscale,
         "missing": f.missing,
-        "ip_forward": f.forwarding,
         "system_dns": f.resolver == Resolver::Stub,
         "service": format!("{:?}", f.service).to_lowercase(),
         "root_launcher": f.launcher,
@@ -467,7 +467,6 @@ pub fn check() -> Value {
 pub fn ready(f: &Facts) -> bool {
     f.missing.is_empty()
         && tailscale_ok(f)
-        && f.forwarding
         && !matches!(f.resolver, Resolver::Other(_))
         && f.service == Service::Current
         && f.launcher.is_some()
@@ -489,9 +488,6 @@ pub fn require_ready() -> Result<String> {
             Some(v) => format!("Tailscale {v} is too old"),
             None => "Tailscale is not installed".into(),
         });
-    }
-    if !f.forwarding {
-        why.push("IPv4 forwarding is off".into());
     }
     if let Resolver::Other(t) = &f.resolver {
         why.push(format!("/etc/resolv.conf points to {t}"));
@@ -562,14 +558,11 @@ fn report(f: &Facts) {
     } else {
         mark(false, &format!("Missing: {}", f.missing.join(", ")));
     }
-    mark(
-        f.forwarding,
-        if f.forwarding {
-            "IPv4 forwarding is on"
-        } else {
-            "IPv4 forwarding is off"
-        },
-    );
+    if f.old_sysctl {
+        note(&format!(
+            "An older Tailweave keeps IPv4 forwarding on at every boot ({SYSCTL})"
+        ));
+    }
     match &f.resolver {
         Resolver::Stub => mark(
             true,
@@ -658,14 +651,7 @@ fn perform(step: &Step, f: &Facts) -> Result<()> {
             Ok(())
         }
         Step::Tailscale => run("sh", &["-c", TAILSCALE_SCRIPT]),
-        Step::Forwarding => {
-            let tmp = Scratch::new()?;
-            let file = tmp.file("sysctl", "# Written by `tailweave setup`: Tailweave routes to tailnets.\nnet.ipv4.ip_forward = 1\n")?;
-            sudo(&[
-                "install", "-o", "root", "-g", "root", "-m", "0644", &file, SYSCTL,
-            ])?;
-            sudo(&["sysctl", "-q", "-w", "net.ipv4.ip_forward=1"])
-        }
+        Step::OldSysctl => sudo(&["rm", "-f", SYSCTL]),
         Step::Dns => switch_dns(f),
         Step::Service => {
             let source = f.source.as_ref().ok_or("tailweave-broker not found")?;
@@ -762,7 +748,7 @@ pub fn wizard(yes: bool) -> Result<bool> {
         color("2", &f.distro)
     );
     report(&f);
-    if ready(&f) && f.resolver == Resolver::Stub {
+    if ready(&f) && f.resolver == Resolver::Stub && !f.old_sysctl {
         println!("\nEverything is set up.");
         return Ok(true);
     }
@@ -917,7 +903,6 @@ mod tests {
             tailscale: Some("1.104.7".into()),
             curl: true,
             sudo: true,
-            forwarding: true,
             resolver: Resolver::Stub,
             launcher: Some(SUDO_LAUNCHER.into()),
             source: Some(PathBuf::from("/home/jane/.cargo/bin/tailweave-broker")),
@@ -946,6 +931,21 @@ mod tests {
         assert!(ready(&f));
         assert_eq!(plan(&f, Choices::default()), (vec![], vec![]));
     }
+    #[test]
+    fn forwarding_is_not_a_setup_step_and_old_boot_file_is_removed() {
+        // The service turns forwarding on while it runs; an older install's
+        // boot-time file is removed without blocking the start.
+        let mut f = facts(Family::Debian);
+        f.old_sysctl = true;
+        assert!(ready(&f));
+        let (steps, blockers) = plan(&f, Choices::default());
+        assert!(blockers.is_empty());
+        assert_eq!(steps, vec![Step::OldSysctl]);
+        assert_eq!(
+            steps[0].commands(&f),
+            vec!["sudo rm -f /etc/sysctl.d/60-tailweave.conf"]
+        );
+    }
 
     #[test]
     fn fresh_ubuntu_plan() {
@@ -953,7 +953,7 @@ mod tests {
         f.missing = vec!["nftables", "dnsmasq-base"];
         f.tailscale = None;
         f.curl = false;
-        f.forwarding = false;
+        f.old_sysctl = true;
         f.resolver = Resolver::Plain;
         f.manager = Some("NetworkManager");
         f.service = Service::Missing;
@@ -965,7 +965,7 @@ mod tests {
             vec![
                 Step::Packages(vec!["nftables", "dnsmasq-base", "curl"]),
                 Step::Tailscale,
-                Step::Forwarding,
+                Step::OldSysctl,
                 Step::Dns,
                 Step::Service,
                 Step::Sudoers

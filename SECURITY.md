@@ -10,10 +10,11 @@
 
 ## Network
 
-- Per-peer /32 and /128 host routes, not overlay summaries; duplicates across tailnets and conflicts with the system Tailscale are refused.
+- Per-peer /32 and /128 host routes, not overlay summaries, and only for peer addresses in Tailscale's ranges (100.64.0.0/10, fd7a:115c:a1e0::/48); other addresses are skipped and counted in Status (`ignored_peer_addresses`). Duplicates across tailnets and conflicts with the system Tailscale are refused.
+- IPv4 forwarding: the broker turns it on at start and never turns it off (other programs may rely on it); setup does not persist it, and removes the boot-time file older versions wrote.
 - Namespace firewall: input only from the host gateway (DNS) and established traffic; forward only host→peer/subnet and replies; overlay destinations and tailnet-only resolvers are dropped on the uplink; other uplink DNS/DoT is dropped; TCP MSS is clamped to the tun MTU.
 - No inter-tailnet transit, no inbound host exposure, no exit nodes.
-- DNS: suffix authority is exact and retained after disconnect as local negative answers; a dead forwarder fails rather than falls back. Browsers using their own DNS-over-HTTPS bypass system split DNS.
+- DNS: suffix authority is exact and retained after disconnect as local negative answers; a dead forwarder fails rather than falls back. The host resolver's systemd-resolved address (169.254.253.53 on `twdns`) is dropped by the owned nft table `inet tailweave_dns` unless it arrives on `lo`, so other hosts cannot query tailnet names. Every dnsmasq drops root to `nobody` (no capabilities) after binding; the broker writes their PID records itself. Browsers using their own DNS-over-HTTPS bypass system split DNS.
 - The HTTP DNS bridge listens on loopback inside one namespace, accepts only loopback peers, connects only to admitted overlay peer addresses, bounds replies (70 KB), in-flight exchanges (64 per resolver) and time (5 s), and stops with Disconnect, Quit or broker exit.
 
 ## Secrets

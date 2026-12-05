@@ -7,8 +7,10 @@ mkdir -p /run/user/1000 && chown 1000:1000 /run/user/1000 && chmod 700 /run/user
 as_user() {
   /bin/su user -s /bin/sh -c "HOME=/home/user XDG_RUNTIME_DIR=/run/user/1000 PATH=/usr/bin:/usr/sbin:/bin $1"
 }
-fail() { echo "SETUP_FAILED: $1"; cat /run/user/1000/tailweave-broker.log 2>/dev/null; poweroff -f; }
+fail() { echo "SETUP_FAILED: $1"; cat /run/user/1000/tailweave-broker.log /home/user/.local/state/tailweave/tailweave-broker.log 2>/dev/null; poweroff -f; }
 echo 0 > /proc/sys/net/ipv4/ip_forward
+# Left by an older Tailweave: forwarding on at every boot.
+printf 'net.ipv4.ip_forward = 1\n' > /etc/sysctl.d/60-tailweave.conf
 
 as_user '/usr/bin/tailweave setup --check' > /run/check-before.json || fail "check before"
 cat /run/check-before.json
@@ -20,8 +22,9 @@ echo SETUP_REQUIRED_BEFORE_START_OK
 
 echo "SUDO_IMPLEMENTATION $(sudo --version 2>&1 | head -1)"
 as_user '/usr/bin/tailweave setup --yes' || fail "wizard"
-[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || fail "forwarding"
-grep -q 'net.ipv4.ip_forward = 1' /etc/sysctl.d/60-tailweave.conf || fail "sysctl file"
+# Setup no longer touches forwarding and removes the older boot-time file.
+[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ] || fail "setup changed forwarding"
+[ ! -e /etc/sysctl.d/60-tailweave.conf ] || fail "old sysctl file kept"
 [ "$(stat -c '%u %a' /usr/local/lib/tailweave/tailweave-broker)" = "0 755" ] || fail "service file"
 cmp -s /usr/bin/tailweave-broker /usr/local/lib/tailweave/tailweave-broker || fail "service copy"
 [ "$(stat -c '%u %a' /etc/sudoers.d/tailweave)" = "0 440" ] || fail "rule file"
@@ -40,7 +43,15 @@ echo SETUP_RULE_ONLY_ALLOWS_THE_SERVICE_FOR_THIS_USER_OK
 
 as_user '/usr/bin/tailweave setup --check' > /run/check-after.json || fail "check after"
 grep -q '"ready": true' /run/check-after.json || { cat /run/check-after.json; fail "ready after"; }
-as_user '/usr/bin/tailweave start' > /run/start.json || fail "start through sudo"
+# Without XDG_RUNTIME_DIR (cron, su, agents) the service log goes to the
+# user's private state directory, never a shared one such as /tmp.
+/bin/su user -s /bin/sh -c "HOME=/home/user PATH=/usr/bin:/usr/sbin:/bin /usr/bin/tailweave start" > /run/start.json || fail "start through sudo"
+[ "$(stat -c '%u %a' /home/user/.local/state/tailweave)" = "1000 700" ] || fail "log directory"
+[ "$(stat -c '%u %a' /home/user/.local/state/tailweave/tailweave-broker.log)" = "1000 600" ] || fail "log file"
+[ ! -e /tmp/tailweave-broker.log ] || fail "log in /tmp"
+echo SETUP_SERVICE_LOG_PRIVATE_WITHOUT_RUNTIME_DIR_OK
+[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || fail "service did not turn on forwarding"
+echo SETUP_SERVICE_TURNS_ON_FORWARDING_OK
 cat /run/start.json
 grep -q '"running": true' /run/start.json || fail "running"
 [ "$(stat -c %u /run/tailweave/broker.sock)" = 1000 ] || fail "socket owner"

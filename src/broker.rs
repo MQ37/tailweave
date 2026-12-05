@@ -50,6 +50,12 @@ const DNS: &str = "/usr/sbin/dnsmasq";
 const RESOLVECTL: &str = "/usr/bin/resolvectl";
 const GUARD_TABLE: u32 = 52100;
 const IPTABLES: &str = "/usr/sbin/iptables";
+/// Host listener that systemd-resolved queries for the owned DNS link; the
+/// owned `inet tailweave_dns` table keeps it unreachable from other hosts.
+const DNS_LINK_ADDRESS: &str = "169.254.253.53";
+const DNS_FIREWALL: &str = "tailweave_dns";
+/// Every dnsmasq drops root to this user after binding its sockets.
+const DNS_USER: &str = "nobody";
 const TS_INPUT_EXCEPTION: &[&str] = &[
     "-i",
     "twh+",
@@ -347,6 +353,110 @@ fn resolver_path() -> Result<()> {
         {
             return Err("unsafe resolved runtime path".into());
         }
+    }
+    Ok(())
+}
+/// Tailscale's address ranges (100.64.0.0/10, fd7a:115c:a1e0::/48).
+fn overlay(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => u32::from(v) & 0xffc00000 == 0x64400000,
+        IpAddr::V6(v) => u128::from(v) >> 80 == 0xfd7a115ca1e0,
+    }
+}
+/// Primary group of the unprivileged DNS user (`nogroup` on Debian and
+/// Ubuntu, `nobody` on Arch); passed by name, as dnsmasq expects.
+fn dns_group() -> Result<String> {
+    let user = unsafe { libc::getpwnam(c"nobody".as_ptr()) };
+    if user.is_null() {
+        return Err(format!(
+            "user {DNS_USER} is missing; the DNS service cannot drop root"
+        ));
+    }
+    let (uid, gid) = unsafe { ((*user).pw_uid, (*user).pw_gid) };
+    let group = unsafe { libc::getgrgid(gid) };
+    if uid == 0 || gid == 0 || group.is_null() {
+        return Err(format!("user {DNS_USER} is privileged or has no group"));
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr((*group).gr_name) }
+        .to_str()
+        .map_err(error)?
+        .to_string();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!("unsupported group of user {DNS_USER}"));
+    }
+    Ok(name)
+}
+/// Root-owned private PID record of an owned child (dnsmasq writes none:
+/// it would hand its file to the unprivileged user).
+fn write_pid(path: &str, pid: u32) -> Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(error)?
+        .write_all(format!("{pid}\n").as_bytes())
+        .map_err(error)
+}
+/// The owned DNS firewall table: None when absent, Some(false) when the
+/// name is taken by a table Tailweave did not create.
+fn dns_firewall() -> Result<Option<bool>> {
+    let tables: serde_json::Value =
+        serde_json::from_slice(&run(NFT, &strings(&["-j", "list", "tables"]), None, 5)?)
+            .map_err(error)?;
+    if !tables["nftables"]
+        .as_array()
+        .ok_or("invalid nft table snapshot")?
+        .iter()
+        .any(|t| t["table"]["family"] == "inet" && t["table"]["name"] == DNS_FIREWALL)
+    {
+        return Ok(None);
+    }
+    let table: serde_json::Value = serde_json::from_slice(&run(
+        NFT,
+        &strings(&["-j", "list", "table", "inet", DNS_FIREWALL]),
+        None,
+        5,
+    )?)
+    .map_err(error)?;
+    Ok(Some(
+        table["nftables"]
+            .as_array()
+            .ok_or("invalid nft table schema")?
+            .iter()
+            .any(|v| {
+                v["table"]["name"] == DNS_FIREWALL && v["table"]["comment"] == "tailweave:dns"
+            }),
+    ))
+}
+/// Before the host resolver listens on the DNS link address: answer only
+/// this host (systemd-resolved's queries arrive on `lo`), never the LAN.
+fn ensure_dns_firewall() -> Result<()> {
+    match dns_firewall()? {
+        Some(true) => return Ok(()),
+        Some(false) => return Err("DNS firewall table occupied; refusing foreign takeover".into()),
+        None => {}
+    }
+    nft(
+        None,
+        &format!(
+            "table inet {DNS_FIREWALL} {{\n comment \"tailweave:dns\"\n chain input {{ type filter hook input priority -20; policy accept;\n iifname != \"lo\" ip daddr {DNS_LINK_ADDRESS} counter drop\n }}\n}}\n"
+        ),
+    )?;
+    if dns_firewall()? != Some(true) {
+        return Err("DNS firewall readback missing".into());
+    }
+    Ok(())
+}
+fn remove_dns_firewall() -> Result<()> {
+    if dns_firewall()? == Some(true) {
+        nft(None, &format!("delete table inet {DNS_FIREWALL}\n"))?;
     }
     Ok(())
 }
@@ -966,11 +1076,7 @@ type Forwarding = (
 /// Whether a split resolver must only be reached through the tailnet:
 /// overlay, private/ULA, or covered by an advertised (non-default) route.
 fn tailnet_only(status: &serde_json::Value, ip: IpAddr) -> bool {
-    let overlay = match ip {
-        IpAddr::V4(v) => u32::from(v) & 0xffc00000 == 0x64400000,
-        IpAddr::V6(v) => u128::from(v) >> 80 == 0xfd7a115ca1e0,
-    };
-    overlay
+    overlay(ip)
         || routable_private((ip, if ip.is_ipv4() { 32 } else { 128 }))
         // An unacceptable advertised route anywhere means acceptance can never
         // be enabled, so a public resolver then stays on the uplink.
@@ -989,10 +1095,7 @@ fn split_resolver_paths(
         .map(|t| t.ip())
         .filter(|ip| tailnet_only(status, *ip))
         .collect();
-    let accept = via.iter().any(|ip| match ip {
-        IpAddr::V4(v) => u32::from(*v) & 0xffc00000 != 0x64400000,
-        IpAddr::V6(v) => u128::from(*v) >> 80 != 0xfd7a115ca1e0,
-    });
+    let accept = via.iter().any(|ip| !overlay(*ip));
     (via, accept)
 }
 /// nft updates for the resolver sets. `replace` flushes first (exactly
@@ -1261,11 +1364,7 @@ fn managed_http_resolvers(
     Ok(plan)
 }
 fn observed_overlay_peer(status: &serde_json::Value, target: IpAddr) -> bool {
-    let overlay = match target {
-        IpAddr::V4(v) => u32::from(v) & 0xffc00000 == 0x64400000,
-        IpAddr::V6(v) => u128::from(v) >> 80 == 0xfd7a115ca1e0,
-    };
-    overlay
+    overlay(target)
         && status["Peer"].as_object().is_some_and(|peers| {
             peers.values().any(|peer| {
                 peer["TailscaleIPs"].as_array().is_some_and(|ips| {
@@ -1334,10 +1433,7 @@ fn managed_forwarders(
                     continue;
                 };
                 let target = endpoint.ip();
-                let overlay = match target {
-                    IpAddr::V4(v) => u32::from(v) & 0xffc00000 == 0x64400000,
-                    IpAddr::V6(v) => u128::from(v) >> 80 == 0xfd7a115ca1e0,
-                };
+                let overlay = overlay(target);
                 let observed_peer = status["Peer"].as_object().is_some_and(|peers| {
                     peers.values().any(|peer| {
                         peer["TailscaleIPs"].as_array().is_some_and(|ips| {
@@ -1594,6 +1690,10 @@ pub struct Runtime {
     stopping: bool,
     /// Last failure to ensure the external client firewall exception.
     compat_error: Option<String>,
+    /// Per profile: peer addresses outside Tailscale's ranges, not routed.
+    ignored_peers: BTreeMap<String, usize>,
+    /// Group of the unprivileged DNS user.
+    dns_group: String,
     _lock: File,
 }
 impl Runtime {
@@ -1620,13 +1720,6 @@ impl Runtime {
         }
         for path in [IP, NFT, TS, TSD, DNS, "/usr/sbin/sysctl", "/usr/bin/cat"] {
             root_executable(path)?;
-        }
-        if fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
-            .map_err(error)?
-            .trim()
-            != "1"
-        {
-            return Err("IPv4 forwarding must already be administratively enabled; broker never changes global sysctls".into());
         }
         resolver_path()?;
         let resolved = fs::symlink_metadata("/etc/resolv.conf")
@@ -1726,8 +1819,20 @@ impl Runtime {
             conflict_notes: BTreeMap::new(),
             stopping: false,
             compat_error: None,
+            ignored_peers: BTreeMap::new(),
+            dns_group: dns_group()?,
             _lock: lock,
         };
+        // Routing into the namespaces needs IPv4 forwarding: turned on while
+        // Tailweave runs, never turned off (VMs and containers on this host may
+        // rely on it too). A reboot restores the system's own setting.
+        let forwarding = "/proc/sys/net/ipv4/ip_forward";
+        if fs::read_to_string(forwarding).map_err(error)?.trim() != "1" {
+            fs::write(forwarding, "1\n").map_err(error)?;
+            if fs::read_to_string(forwarding).map_err(error)?.trim() != "1" {
+                return Err("IPv4 forwarding could not be turned on".into());
+            }
+        }
         // Restart recovery trusts only the fixed root journal, never a user's Store.
         let old: Vec<_> = rt.journal.entries.values().cloned().collect();
         for e in old {
@@ -2284,14 +2389,14 @@ impl Runtime {
             &strings(&[
                 "--keep-in-foreground",
                 "--conf-file=/dev/null",
-                "--user=root",
-                "--group=root",
+                &format!("--user={DNS_USER}"),
+                &format!("--group={}", self.dns_group),
                 "--no-hosts",
                 "--no-resolv",
                 "--bind-interfaces",
                 &format!("--listen-address={}", e.net()),
                 "--local=/#/",
-                &format!("--pid-file={RUN}/{}/dns.pid", e.id),
+                "--pid-file=",
                 "--cache-size=0",
             ]),
         )?;
@@ -2305,6 +2410,7 @@ impl Runtime {
             let _ = daemon.wait();
             return Err("isolated daemon/resolver exited during startup".into());
         }
+        let resolver_pid = resolver.id();
         self.children.insert(
             e.id.clone(),
             Children {
@@ -2315,6 +2421,8 @@ impl Runtime {
                 dns_published: false,
             },
         );
+        // A failure from here on is rolled back by Connect's deactivation.
+        write_pid(&format!("{RUN}/{}/dns.pid", e.id), resolver_pid)?;
         // tailscaled persists accepted routes and would install newly
         // advertised ones at start, before any admission. Start with them
         // off; Refresh re-enables them only after checking every route.
@@ -2343,7 +2451,7 @@ impl Runtime {
         let raw: serde_json::Value = serde_json::from_slice(bytes).map_err(error)?;
         let diagnostics = status_diagnostics(&raw);
         Ok(
-            serde_json::json!({"id":id,"state":value["backend_state"],"identity":value["identity"],"diagnostics":diagnostics,"namespace":e.ns(),"bootstrap":self.journal.bootstrap,"dns_endpoint":"127.0.0.153","guarded_destinations":e.peers,"system_dns":self.resolved,"dns_guards":e.suffixes().collect::<Vec<_>>(),"client_logging":e.client_logging,"routes_accepted":e.routes_accepted,"accept_routes":e.accept_routes,"subnet_routes":e.subnets,"subnet_routing":self.subnet_notes.get(id),"http_dns_resolvers":self.children.get(id).and_then(|c| c.bridge.as_ref()).map_or(0, |b| b.resolvers.len()),"http_dns":self.http_dns_notes.get(id),"used_by_another_account":self.conflict_notes.get(id),"devices":self.device_counts.get(id),"last_error":self.last_errors.get(id),"exit_node":"unsupported"}),
+            serde_json::json!({"id":id,"state":value["backend_state"],"identity":value["identity"],"diagnostics":diagnostics,"namespace":e.ns(),"bootstrap":self.journal.bootstrap,"dns_endpoint":"127.0.0.153","guarded_destinations":e.peers,"system_dns":self.resolved,"dns_guards":e.suffixes().collect::<Vec<_>>(),"client_logging":e.client_logging,"routes_accepted":e.routes_accepted,"accept_routes":e.accept_routes,"subnet_routes":e.subnets,"subnet_routing":self.subnet_notes.get(id),"http_dns_resolvers":self.children.get(id).and_then(|c| c.bridge.as_ref()).map_or(0, |b| b.resolvers.len()),"http_dns":self.http_dns_notes.get(id),"used_by_another_account":self.conflict_notes.get(id),"devices":self.device_counts.get(id),"ignored_peer_addresses":self.ignored_peers.get(id),"last_error":self.last_errors.get(id),"exit_node":"unsupported"}),
         )
     }
     /// Owner opt-in like `tailscale set --accept-routes`; applied by the next
@@ -2852,7 +2960,9 @@ impl Runtime {
         if parsed["identity"].is_null() {
             return Err("official identity incomplete".into());
         }
-        let peers = parsed["peer_addresses"]
+        // Only Tailscale's own address ranges become host routes; anything
+        // else a control plane reports is skipped (and counted in Status).
+        let (peers, ignored): (Vec<IpAddr>, Vec<IpAddr>) = parsed["peer_addresses"]
             .as_array()
             .ok_or("missing peers")?
             .iter()
@@ -2862,7 +2972,9 @@ impl Runtime {
                     .parse::<IpAddr>()
                     .map_err(error)
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .partition(|p| overlay(*p));
         let observed_devices = peers.iter().filter(|p| p.is_ipv4()).count();
         let dns = status["CurrentTailnet"]["MagicDNSSuffix"]
             .as_str()
@@ -2939,6 +3051,11 @@ impl Runtime {
         }
         if published.is_ok() {
             self.device_counts.insert(id.into(), observed_devices);
+            if ignored.is_empty() {
+                self.ignored_peers.remove(id);
+            } else {
+                self.ignored_peers.insert(id.into(), ignored.len());
+            }
             self.compat_error = self
                 .external_input_exception()
                 .err()
@@ -3049,7 +3166,7 @@ impl Runtime {
         if !cover.is_empty() {
             nft(Some(e), &cover)?;
         }
-        let mut config = format!("no-resolv\nno-hosts\ncache-size=0\nbind-interfaces\nlisten-address={}\npid-file={RUN}/{}/dns.pid\nuser=root\ngroup=root\nserver=/{magic}/100.100.100.100\n", e.net(), e.id);
+        let mut config = format!("no-resolv\nno-hosts\ncache-size=0\nbind-interfaces\nlisten-address={}\npid-file=\nuser={DNS_USER}\ngroup={}\nserver=/{magic}/100.100.100.100\n", e.net(), self.dns_group);
         for (domain, targets) in forwarders {
             for target in targets {
                 config += &dnsmasq_server(domain, *target);
@@ -3095,10 +3212,12 @@ impl Runtime {
         if replacement.try_wait().map_err(error)?.is_some() {
             return Err("scoped namespace DNS endpoint failed to start".into());
         }
+        let pid = replacement.id();
         self.children
             .get_mut(&e.id)
             .ok_or("runtime disconnected")?
             .resolver = replacement;
+        write_pid(&format!("{RUN}/{}/dns.pid", e.id), pid)?;
         nft(Some(e), &resolver_set_rules(forwarders, via_tailnet, true))?;
         Ok(())
     }
@@ -3203,7 +3322,7 @@ impl Runtime {
             let _ = c.kill();
             let _ = c.wait();
         }
-        let mut config=String::from("no-resolv\nno-hosts\ncache-size=0\nbind-interfaces\nlisten-address=127.0.0.153\npid-file=/run/tailweave/host-dns.pid\nuser=root\ngroup=root\n");
+        let mut config = format!("no-resolv\nno-hosts\ncache-size=0\nbind-interfaces\nlisten-address=127.0.0.153\npid-file=\nuser={DNS_USER}\ngroup={}\n", self.dns_group);
         for e in self.journal.entries.values() {
             for s in e.suffixes() {
                 if self.children.get(&e.id).is_some_and(|c| c.dns_published) {
@@ -3214,22 +3333,24 @@ impl Runtime {
             }
         }
         if self.resolved && self.journal.entries.values().any(|e| e.suffix.is_some()) {
-            config += "listen-address=169.254.253.53\n";
+            ensure_dns_firewall()?;
+            config += &format!("listen-address={DNS_LINK_ADDRESS}\n");
         }
         fs::write(format!("{RUN}/dns.conf"), config).map_err(error)?;
-        self.dns = Some(
-            Command::new(DNS)
-                .args([
-                    "--keep-in-foreground",
-                    &format!("--conf-file={RUN}/dns.conf"),
-                ])
-                .env_clear()
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(error)?,
-        );
+        let child = Command::new(DNS)
+            .args([
+                "--keep-in-foreground",
+                &format!("--conf-file={RUN}/dns.conf"),
+            ])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(error)?;
+        let pid = child.id();
+        self.dns = Some(child);
+        write_pid(&format!("{RUN}/host-dns.pid"), pid)?;
         thread::sleep(Duration::from_millis(100));
         if self
             .dns
@@ -3624,6 +3745,7 @@ impl Runtime {
         self.http_dns_notes.remove(&e.id);
         self.conflict_notes.remove(&e.id);
         self.device_counts.remove(&e.id);
+        self.ignored_peers.remove(&e.id);
         if let Some(mut c) = self.children.remove(&e.id) {
             c.bridge = None;
             let _ = c.resolver.kill();
@@ -3839,6 +3961,7 @@ impl Runtime {
             notes.remove(id);
         }
         self.conflict_notes.remove(id);
+        self.ignored_peers.remove(id);
         Ok(serde_json::json!({"id":id,"forgotten":true}))
     }
     /// Disconnect and release every profile, then remove the shared DNS link,
@@ -3865,6 +3988,11 @@ impl Runtime {
             let _ = c.kill();
             let _ = c.wait();
         }
+        match fs::remove_file(format!("{RUN}/host-dns.pid")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(error(e)),
+            _ => {}
+        }
+        remove_dns_firewall()?;
         if Path::new("/sys/class/net/twdns").exists() {
             let links: serde_json::Value =
                 serde_json::from_slice(&ip(&["-j", "link", "show", "dev", "twdns"])?)

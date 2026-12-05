@@ -268,6 +268,137 @@ fn dns_runtime_snapshot() -> Result<serde_json::Value> {
     }
     Ok(value.into())
 }
+/// Fix: every owned dnsmasq drops root after binding (user nobody, no
+/// capabilities); its PID record is the broker's own root-owned file.
+fn unprivileged_dns() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for record in [
+        "/run/tailweave/host-dns.pid".to_string(),
+        format!("/run/tailweave/{A}/dns.pid"),
+    ] {
+        let m = std::fs::symlink_metadata(&record).map_err(|e| e.to_string())?;
+        if m.uid() != 0 || m.mode() & 0o777 != 0o600 {
+            return Err(format!(
+                "PID record {record} not root-owned 0600: uid {} mode {:o}",
+                m.uid(),
+                m.mode()
+            ));
+        }
+        let pid = std::fs::read_to_string(&record).map_err(|e| e.to_string())?;
+        let pid = pid.trim();
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|e| e.to_string())?;
+        if !exe.ends_with("dnsmasq") {
+            return Err(format!("{record} names {exe:?}, not the resolver"));
+        }
+        let status =
+            std::fs::read_to_string(format!("/proc/{pid}/status")).map_err(|e| e.to_string())?;
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default()
+        };
+        if field("Uid:") != "65534 65534 65534 65534"
+            || field("Gid:") != "65534 65534 65534 65534"
+            || !field("Groups:").is_empty()
+            || field("CapEff:") != "0000000000000000"
+            || field("CapPrm:") != "0000000000000000"
+        {
+            return Err(format!("resolver {record} kept privileges: {status}"));
+        }
+    }
+    for default in ["/run/dnsmasq.pid", "/run/dnsmasq/dnsmasq.pid"] {
+        if std::path::Path::new(default).exists() {
+            return Err(format!("dnsmasq wrote its default PID file {default}"));
+        }
+    }
+    println!("DNS_RESOLVERS_RUN_UNPRIVILEGED_OK");
+    Ok(())
+}
+/// Fix: the host resolver's DNS link address (169.254.253.53) answers this
+/// host (systemd-resolved) but never a LAN neighbour routing to it.
+fn lan_dns_probe() -> Result<()> {
+    ip(&["netns", "add", "lanprobe"])?;
+    ip(&[
+        "link", "add", "lan0", "type", "veth", "peer", "name", "lan1",
+    ])?;
+    ip(&["link", "set", "lan1", "netns", "lanprobe"])?;
+    ip(&["addr", "add", "198.18.0.1/30", "dev", "lan0"])?;
+    ip(&["link", "set", "lan0", "up"])?;
+    ns("lanprobe", &["link", "set", "lo", "up"])?;
+    ns("lanprobe", &["addr", "add", "198.18.0.2/30", "dev", "lan1"])?;
+    ns("lanprobe", &["link", "set", "lan1", "up"])?;
+    ns(
+        "lanprobe",
+        &["route", "add", "169.254.253.53/32", "via", "198.18.0.1"],
+    )?;
+    let local = cmd("/bin/nslookup", &["node.a.example.test", "169.254.253.53"]);
+    let lan = cmd(
+        "/usr/bin/ip",
+        &[
+            "netns",
+            "exec",
+            "lanprobe",
+            "/bin/nslookup",
+            "node.a.example.test",
+            "169.254.253.53",
+        ],
+    );
+    let counter = cmd("/usr/sbin/nft", &["list", "table", "inet", "tailweave_dns"]);
+    ip(&["netns", "del", "lanprobe"])?;
+    let _ = ip(&["link", "del", "lan0"]);
+    if !local.as_deref().unwrap_or_default().contains("100.64.0.2") {
+        return Err(format!("host lost its DNS link resolver: {local:?}"));
+    }
+    if lan.is_ok() {
+        return Err(format!("LAN neighbour resolved a tailnet name: {lan:?}"));
+    }
+    let counter = counter?;
+    if !counter.contains("comment \"tailweave:dns\"") || counter.contains("packets 0 ") {
+        return Err(format!(
+            "DNS link firewall did not drop the query: {counter}"
+        ));
+    }
+    println!("DNS_LINK_LISTENER_UNREACHABLE_FROM_LAN_OK");
+    Ok(())
+}
+/// Fix: peer addresses outside Tailscale's ranges are never routed; the
+/// account still connects and Status counts what was skipped.
+fn foreign_peer_addresses(rt: &mut Runtime) -> Result<()> {
+    std::fs::write("/run/managed-foreign-peer", "labelled fixture").map_err(|e| e.to_string())?;
+    let status = fixture_refresh(rt, A);
+    std::fs::remove_file("/run/managed-foreign-peer").map_err(|e| e.to_string())?;
+    let status = status?;
+    if status["ignored_peer_addresses"] != 2 {
+        return Err(format!("foreign peer addresses not reported: {status}"));
+    }
+    let kernel = format!(
+        "{}{}{}{}",
+        ip(&["-4", "route", "show", "table", "all"])?,
+        ip(&["-6", "route", "show", "table", "all"])?,
+        ip(&["-4", "rule", "show"])?,
+        ip(&["-6", "rule", "show"])?
+    );
+    let journal =
+        std::fs::read_to_string("/var/lib/tailweave/journal.json").map_err(|e| e.to_string())?;
+    for foreign in ["198.51.100.77", "2001:db8::77"] {
+        if kernel.contains(foreign) || journal.contains(foreign) {
+            return Err(format!("foreign peer address {foreign} routed or retained"));
+        }
+    }
+    if !status["guarded_destinations"]
+        .as_array()
+        .is_some_and(|p| p.iter().any(|a| a == "100.64.0.2"))
+    {
+        return Err(format!("tailnet peers lost with a foreign one: {status}"));
+    }
+    if !fixture_refresh(rt, A)?["ignored_peer_addresses"].is_null() {
+        return Err("skipped peer count kept after the peer left".into());
+    }
+    println!("PEER_ADDRESSES_OUTSIDE_TAILSCALE_RANGES_NOT_ROUTED_OK");
+    Ok(())
+}
 fn ping(addr: &str) -> Result<String> {
     cmd("/bin/ping", &["-c", "1", "-W", "2", addr])
 }
@@ -494,6 +625,12 @@ exec /usr/sbin/nft-real "$@"
     }
     if std::path::Path::new("/sys/class/net/twdns").exists() {
         return Err("shutdown left the DNS link".into());
+    }
+    if cmd("/usr/sbin/nft", &["list", "table", "inet", "tailweave_dns"]).is_ok() {
+        return Err("shutdown left the DNS link firewall".into());
+    }
+    if std::path::Path::new("/run/tailweave/host-dns.pid").exists() {
+        return Err("shutdown left the resolver PID record".into());
     }
     if !ip(&["route", "show", "table", "52100"])
         .map(|o| o.trim().is_empty())
@@ -730,6 +867,16 @@ fn external_fixture() -> Result<()> {
         {
             response["Routes"]["corp.example.test"] =
                 serde_json::json!([{"Addr":"http://100.64.0.2:8053/dns-query"}]);
+        }
+        // Labelled fixture: a peer whose addresses lie outside Tailscale's
+        // ranges (a compromised or misbehaving control plane).
+        if managed
+            && !managed_b
+            && std::path::Path::new("/run/managed-foreign-peer").exists()
+            && path == "/localapi/v0/status"
+        {
+            response["Peer"]
+                ["nodekey:2222222222222222222222222222222222222222222222222222222222222222"] = serde_json::json!({"ID":"foreign","UserID":1,"TailscaleIPs":["198.51.100.77","2001:db8::77"]});
         }
         let prefs = managed && std::path::Path::new("/run/managed-prefs").exists();
         if prefs && first.starts_with("POST /localapi/v0/check-prefs ") {
@@ -1231,6 +1378,7 @@ exec /usr/sbin/nft-real "$@"
         println!("{response}");
     }
     println!("ISOLATED_DNS_PACKET_OK");
+    unprivileged_dns()?;
     // Actual production Refresh through the official CLI, backed by a labelled
     // read-only LocalAPI double. New peers must not be published on refusal.
     let before_pids = ip(&["netns", "pids", &format!("tw-{A}")])?;
@@ -1544,6 +1692,7 @@ exec /usr/sbin/nft-real "$@"
     );
     println!("SPLIT_RESOLVER_ROUTE_WITHDRAWAL_DROPPED_ON_UPLINK_OK");
     http_split_resolver(&mut rt)?;
+    foreign_peer_addresses(&mut rt)?;
     if std::path::Path::new("/compat-test").exists() {
         let answer = cmd("/bin/nslookup", &["node.corp.example.test"])?;
         assert!(
@@ -1948,6 +2097,7 @@ exec /usr/sbin/dnsmasq-real "$@"
             "system resolver did not route managed suffix: {answer}"
         );
         println!("SYSTEM_RESOLVED_SPLIT_DNS_OK");
+        lan_dns_probe()?;
     }
     for destination in ["172.31.240.1", "100.64.0.3", "10.0.2.2"] {
         if cmd(

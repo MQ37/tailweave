@@ -13,11 +13,12 @@ A Linux host connects to any number of Tailscale tailnets at once (bounded by 60
 ## Behaviour
 
 1. Connect allocates a slot: namespace `tw-ID`, veth `twhN`/`tw-u`, nft table, official daemon with private state and bootstrap DNS from the uplink. Login runs the official browser flow in the user's browser.
-2. Refresh (on connect, on request, and every 30 s by the broker for every account it routes) reads official status and DNS configuration, admits them, then publishes per-peer host rules (5260) into the profile table, retained unreachable guards (5265), namespace DNS forwarding and the host split-DNS link `twdns`.
+2. Refresh (on connect, on request, and every 30 s by the broker for every account it routes) reads official status and DNS configuration, admits them, then publishes per-peer host rules (5260) into the profile table for peer addresses in Tailscale's ranges (others are skipped and counted), retained unreachable guards (5265), namespace DNS forwarding and the host split-DNS link `twdns`, whose address answers only this host.
 3. Split DNS: each suffix forwards to its admitted resolvers. Literal IP resolvers (public, overlay peers, or private behind an acceptable advertised route) are forwarded by the namespace dnsmasq; `http://` resolvers at observed peer overlay addresses are bridged (RFC 8484 POST) by broker threads inside the namespace. Every other resolver form leaves the suffix locally negative. Global resolver overrides and MagicDNS overlaps are refused.
 4. Subnet routes (opt-in per account): native `--accept-routes` precedence for locally generated traffic (5257/5258/5263), all-or-nothing admission of advertised routes; prefixes overlapping another account or the system Tailscale are skipped for that account.
-5. Disconnect stops the daemon and removes the allocation, keeping guards and negative DNS; Release (part of every disconnect in the TUI and CLI) removes those too. Quit releases everything, removes `twdns`, the host dnsmasq and the `ts-input` exception, and stops the broker.
+5. Disconnect stops the daemon and removes the allocation, keeping guards and negative DNS; Release (part of every disconnect in the TUI and CLI) removes those too. Quit releases everything, removes `twdns` and its firewall table, the host dnsmasq and the `ts-input` exception, and stops the broker.
 6. Broker start recovers from a crash: it tears down every allocation recorded in the journal, then adopts the current uplink.
+7. Broker start turns on IPv4 forwarding if it is off and never turns it off; setup does not persist it. Every dnsmasq drops root to `nobody` after binding its sockets.
 
 ## Requirements
 

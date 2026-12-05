@@ -55,16 +55,14 @@ Tailweave setup  Ubuntu 26.04 LTS
 
   ✓ Tailscale 1.106.4
   ✗ Missing: nftables, dnsmasq-base
-  ✗ IPv4 forwarding is off
   ✓ Name lookups use systemd-resolved: tailnet names work in every app
   ✗ Tailweave service not installed
   ✗ No way to start the service as root yet
 
 Tailweave will:
   1. Install nftables dnsmasq-base
-  2. Turn on IPv4 forwarding, needed to route to the tailnets (/etc/sysctl.d/60-tailweave.conf)
-  3. Install the Tailweave service to /usr/local/lib/tailweave/tailweave-broker (owned by root)
-  4. Let jane start that service without a password (/etc/sudoers.d/tailweave; nothing else)
+  2. Install the Tailweave service to /usr/local/lib/tailweave/tailweave-broker (owned by root)
+  3. Let jane start that service without a password (/etc/sudoers.d/tailweave; nothing else)
 
 Continue? [Y/n]
 
@@ -77,7 +75,6 @@ Then press `a` to add an account and `Enter` to connect; the login page opens in
 What setup may do, each step shown with its commands first:
 
 - install missing packages: iproute2, nftables, dnsmasq (`dnsmasq-base` on Debian/Ubuntu, so no second DNS server starts), iptables, and Tailscale (official install script on Debian/Ubuntu, the `tailscale` package on Arch). Tailscale 1.104.6 or newer is needed; the system Tailscale may stay logged out.
-- turn on IPv4 forwarding;
 - offer to switch name lookups to systemd-resolved when NetworkManager or systemd-networkd manages the network (Debian and Arch often do not use it yet). It is checked afterwards and undone if no DNS server shows up. Without it Tailweave works, but tailnet names resolve only through `127.0.0.153`;
 - copy the root service to `/usr/local/lib/tailweave/` and add a sudo rule that lets only your user start only that program without a password.
 
@@ -122,6 +119,7 @@ tailweave accept-routes | deny-routes | allow-logging | deny-logging ACCOUNT
 
 - Each account gets a network and mount namespace with its own official `tailscaled`, private state and a veth link to the host.
 - On every refresh the root service reads the official status and DNS configuration, checks them, and installs per-device routes and policy rules, split-DNS routing domains and, if enabled, subnet routes. Everything it creates is tagged and read back, so teardown removes exactly what it added.
+- The root service turns on IPv4 forwarding when it starts (routing into the namespaces needs it) and never turns it off, since VMs or containers on the computer may rely on it too; nothing keeps it on across a reboot.
 - The unprivileged `tailweave` program talks to the root service over a socket only your user can use, with a fixed set of operations.
 
 Details: [SPEC.md](SPEC.md), [docs/RUNTIME.md](docs/RUNTIME.md), [SECURITY.md](SECURITY.md).

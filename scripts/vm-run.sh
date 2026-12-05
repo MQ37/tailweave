@@ -88,8 +88,12 @@ case "${VM_ACTION:-test}" in setup-test|setup-rs-test)
   ;;
 esac
 cp /etc/ssl/certs/ca-certificates.crt "$guest/etc/ca-certificates.crt"
-printf 'root:x:0:0:root:/:/bin/sh\nuser:x:1000:1000:user:/:/bin/sh\nsystemd-resolve:x:991:991:resolver:/:/bin/false\n' > "$guest/etc/passwd"
-printf 'root:x:0:\nuser:x:1000:\nsystemd-resolve:x:991:\n' > "$guest/etc/group"
+# `nobody` as on the real distributions: group nogroup on Debian/Ubuntu,
+# nobody on Arch (the resolvers drop root to it).
+nobody_group=nogroup
+[ "${VM_ACTION:-test}" != arch-test ] || nobody_group=nobody
+printf 'root:x:0:0:root:/:/bin/sh\nuser:x:1000:1000:user:/:/bin/sh\nsystemd-resolve:x:991:991:resolver:/:/bin/false\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n' > "$guest/etc/passwd"
+printf 'root:x:0:\nuser:x:1000:\nsystemd-resolve:x:991:\n%s:x:65534:\n' "$nobody_group" > "$guest/etc/group"
 cp /scripts/vm-init.sh "$guest/init"
 chmod 755 "$guest/init"
 cd "$guest"

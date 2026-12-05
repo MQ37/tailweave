@@ -37,15 +37,15 @@ To undo a switch by hand: `sudo mv /etc/resolv.conf.tailweave-backup /etc/resolv
 | `~/.cargo/bin/tailweave`, `tailweave-broker` | you | the program and the service it installs |
 | `/usr/local/lib/tailweave/tailweave-broker` | root 0755 | the root service |
 | `/etc/sudoers.d/tailweave` | root 0440 | sudo rule for starting the service |
-| `/etc/sysctl.d/60-tailweave.conf` | root 0644 | IPv4 forwarding (only if setup turned it on) |
+| `/etc/sysctl.d/60-tailweave.conf` | root 0644 | only from older versions (forwarding at every boot); setup removes it |
 | `~/.config/tailweave/config.json` | you | records that setup installed the sudo rule |
 | `~/.local/share/tailweave/profiles/` | you, 0700 | account labels and opaque IDs |
 | `/var/lib/tailweave/` | root 0700 | journal and per-account official node state (logins) |
 | `/run/tailweave/` | root 0711 | socket, lock, resolver configuration (RAM) |
 | `/etc/netns/` | root 0755 | per-account resolver views, removed on disconnect |
-| `$XDG_RUNTIME_DIR/tailweave-broker.log` | you | service errors |
+| `$XDG_RUNTIME_DIR/tailweave-broker.log`, else `~/.local/state/tailweave/` | you, 0600 | service errors |
 
-While an account runs, the host has: per-peer rules 5260/5265, optional subnet rules 5257/5258/5263, profile table `522xx` and guard table 52100, veth `twhN`, namespace `tw-ID`, dummy link `twdns` with routing domains in systemd-resolved, a dnsmasq on 127.0.0.153, and the `ts-input` rule `-i twh+ -s 100.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment tailweave-owned -j RETURN`.
+While the service runs, IPv4 forwarding is on (it turns it on at start and leaves it on until the next reboot). While an account runs, the host has: per-peer rules 5260/5265, optional subnet rules 5257/5258/5263, profile table `522xx` and guard table 52100, veth `twhN`, namespace `tw-ID`, dummy link `twdns` with routing domains in systemd-resolved, the nft table `inet tailweave_dns` that keeps `twdns`'s address answering only this computer, a dnsmasq on 127.0.0.153 (running as `nobody`), and the `ts-input` rule `-i twh+ -s 100.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment tailweave-owned -j RETURN`.
 
 After switching Wi-Fi/Ethernet or updating, the TUI says so; press `n` to restart Tailweave (connected accounts reconnect).
 
@@ -58,4 +58,4 @@ cargo uninstall tailweave
 
 `uninstall` asks whether to delete the logins too (`/var/lib/tailweave` and your account list); their devices stay in the tailnets' admin consoles until removed there. IPv4 forwarding stays on until the next restart, and a name-lookup switch is not undone (see above). If the service is stuck: `sudo pkill -x tailweave-broker`, then run `tailweave` once and press `q`; startup recovery removes runtime state.
 
-Check: `ip rule` shows only the base and system Tailscale rules, `ip link show twdns` fails, and `sudo iptables -S ts-input | grep tailweave` prints nothing.
+Check: `ip rule` shows only the base and system Tailscale rules, `ip link show twdns` fails, `sudo nft list table inet tailweave_dns` fails, and `sudo iptables -S ts-input | grep tailweave` prints nothing.

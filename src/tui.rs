@@ -200,15 +200,16 @@ fn change_profiles(dir: &Path, request: impl Fn() -> Request) -> Result<serde_js
 /// Starts and stops the root broker through the non-interactive root
 /// launcher set up by `tailweave setup` (`sudo -n` with a rule for it).
 pub(crate) struct Launcher {
-    log: PathBuf,
+    /// None without `XDG_RUNTIME_DIR` and `HOME`.
+    log: Option<PathBuf>,
     child: Option<Child>,
 }
 impl Launcher {
-    /// Broker output goes to `$XDG_RUNTIME_DIR/tailweave-broker.log`.
+    /// Broker output goes to the file `log_location` picks.
     pub(crate) fn new() -> Self {
-        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+        let var = |name| std::env::var(name).ok();
         Launcher {
-            log: PathBuf::from(format!("{runtime}/tailweave-broker.log")),
+            log: log_location(var("XDG_RUNTIME_DIR"), var("XDG_STATE_HOME"), var("HOME")),
             child: None,
         }
     }
@@ -258,11 +259,26 @@ impl Launcher {
         let root = crate::setup::require_ready()?;
         let mut parts = root.split_whitespace();
         let program = parts.next().ok_or("no root launcher")?;
+        let log_path = self
+            .log
+            .clone()
+            .ok_or("no place for the service log: set XDG_RUNTIME_DIR or HOME")?;
+        if let Some(dir) = log_path.parent() {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        use std::os::unix::fs::OpenOptionsExt;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.log)
-            .map_err(|e| e.to_string())?;
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&log_path)
+            .map_err(|e| format!("{}: {e}", log_path.display()))?;
         use std::os::unix::process::CommandExt;
         let mut command = Command::new(program);
         command
@@ -299,7 +315,7 @@ impl Launcher {
                     self.child = None;
                     return Err(format!(
                         "the root service did not start; see {}",
-                        self.log.display()
+                        log_path.display()
                     ));
                 }
             }
@@ -307,7 +323,7 @@ impl Launcher {
         }
         Err(format!(
             "the root service did not become ready; see {}",
-            self.log.display()
+            log_path.display()
         ))
     }
 }
@@ -2446,9 +2462,50 @@ fn handle_key(key: Key, ui: &mut Ui, state: &State, jobs: &mpsc::Sender<Job>, st
     }
 }
 
+/// Service log: `$XDG_RUNTIME_DIR/tailweave-broker.log`, else in the private
+/// `$XDG_STATE_HOME/tailweave/` (`~/.local/state/tailweave/`), never a
+/// shared directory such as /tmp. Relative or empty values are ignored, as
+/// the XDG specification asks.
+pub(crate) fn log_location(
+    runtime: Option<String>,
+    state: Option<String>,
+    home: Option<String>,
+) -> Option<PathBuf> {
+    let absolute = |v: Option<String>| v.filter(|v| v.starts_with('/'));
+    if let Some(runtime) = absolute(runtime) {
+        return Some(PathBuf::from(runtime).join("tailweave-broker.log"));
+    }
+    let state = absolute(state)
+        .map(PathBuf::from)
+        .or_else(|| absolute(home).map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(state.join("tailweave/tailweave-broker.log"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn service_log_never_falls_back_to_a_shared_directory() {
+        let s = |v: &str| Some(v.to_string());
+        let at = |r, st, h| log_location(r, st, h).map(|p| p.display().to_string());
+        assert_eq!(
+            at(s("/run/user/1000"), s("/x"), s("/home/a")).as_deref(),
+            Some("/run/user/1000/tailweave-broker.log")
+        );
+        assert_eq!(
+            at(None, None, s("/home/a")).as_deref(),
+            Some("/home/a/.local/state/tailweave/tailweave-broker.log")
+        );
+        assert_eq!(
+            at(s(""), s("/srv/state"), s("/home/a")).as_deref(),
+            Some("/srv/state/tailweave/tailweave-broker.log")
+        );
+        assert_eq!(
+            at(s("relative"), s("relative"), s("/home/a")).as_deref(),
+            Some("/home/a/.local/state/tailweave/tailweave-broker.log")
+        );
+        assert_eq!(at(None, None, None), None);
+    }
     #[test]
     fn uplink_prefers_lowest_metric_and_skips_tailnet_links() {
         let routes = serde_json::json!([

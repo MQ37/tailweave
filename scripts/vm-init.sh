@@ -24,11 +24,13 @@ modprobe e1000
 echo nameserver 100.100.100.100 > /etc/resolv.conf
 if [ -f /compat-test ]; then . /compat-init.sh; fi
 if [ -f /setup-test ]; then . /setup-init.sh; poweroff -f; fi
-echo 1 > /proc/sys/net/ipv4/ip_forward
+# The broker turns IPv4 forwarding on itself (nothing at boot does).
+echo 0 > /proc/sys/net/ipv4/ip_forward
 /usr/bin/tailweave-broker --owner-uid 1000 --uplink eth0 --bootstrap 10.0.2.3 >/run/broker.log 2>&1 &
 broker_pid=$!
 sleep 2
 if [ -S /run/tailweave/broker.sock ]; then echo BROKER_START_OK; else cat /run/broker.log; echo BROKER_START_MISSING; poweroff -f; fi
+if [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ]; then echo BROKER_TURNS_ON_FORWARDING_OK; else echo FORWARDING_NOT_TURNED_ON; poweroff -f; fi
 /usr/bin/tailweave-vm-tests --auth-probe
 id=11111111111111111111111111111111
 if /bin/su user -s /bin/sh -c '/usr/bin/tailweave connect 11111111111111111111111111111111' > /run/connect.json 2>/run/connect.err; then
@@ -45,7 +47,14 @@ for pid in $(/usr/bin/ip netns pids tw-$id); do
  [ "$(readlink /proc/$pid/ns/net)" != "$(readlink /proc/1/ns/net)" ]
  [ "$(readlink /proc/$pid/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ]
  /usr/bin/nsenter -t "$pid" -m /usr/bin/cat /etc/resolv.conf | grep -q 'nameserver 10.0.2.3'
+ # The account's resolver dropped root right after binding.
+ case "$(readlink /proc/$pid/exe)" in */dnsmasq)
+  [ "$(awk '/^Uid:/ {print $2,$3,$4,$5}' /proc/$pid/status)" = "65534 65534 65534 65534" ] || { grep -E '^(Uid|Gid|Cap)' /proc/$pid/status; echo NAMESPACE_DNS_PRIVILEGED; poweroff -f; }
+  [ "$(awk '/^CapEff:/ {print $2}' /proc/$pid/status)" = 0000000000000000 ] || { echo NAMESPACE_DNS_CAPABLE; poweroff -f; }
+  resolvers=$((${resolvers:-0} + 1))
+ ;; esac
 done
+[ "${resolvers:-0}" = 1 ] || { echo NAMESPACE_DNS_MISSING; poweroff -f; }
 echo ACTUAL_NET_MOUNT_BOOTSTRAP_ISOLATION_OK
 [ -f /compat-test ] || echo nameserver 100.100.100.100 > /etc/resolv.conf
 /usr/bin/ip netns exec tw-$id cat /etc/resolv.conf
